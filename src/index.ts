@@ -3,7 +3,7 @@ import { Message, Ollama } from 'ollama'
 import identity from './identity'
 import 'dotenv/config'
 
-const MAX_HISTORY = 25
+const MAX_HISTORY = 40
 
 const client = new Client({
     intents: [
@@ -12,7 +12,12 @@ const client = new Client({
         GatewayIntentBits.MessageContent
     ],
 })
-const ollama = new Ollama()
+const ollama = new Ollama({
+    host: 'https://ollama.com',
+    headers: {
+        Authorization: 'Bearer ' + process.env.OLLAMA_API_KEY,
+    },
+})
 
 const conversations = new Collection<Snowflake, Message[]>()
 
@@ -41,7 +46,6 @@ client.on('messageCreate', async (message) => {
         message.channel.sendTyping()
 
         const history = getConversation(message.channelId)
-
         const username = message.member?.displayName ?? message.author.username
         
         history.push({ role: 'user', content: `[${username}]: ${content}` })
@@ -50,8 +54,10 @@ client.on('messageCreate', async (message) => {
             history.splice(0, history.length - MAX_HISTORY)
         }
 
+        console.log(history)
+
         const response = await ollama.chat({
-            model: 'glm-5:cloud',
+            model: 'kimi-k2.5:cloud',
             messages: [
                 { role: 'system', content: identity },
                 ...history

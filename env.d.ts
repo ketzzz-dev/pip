@@ -2,7 +2,7 @@ declare global {
     namespace NodeJS {
         interface ProcessEnv {
             DISCORD_TOKEN: string
-            AI_API_KEY: string
+            OLLAMA_API_KEY: string
         }
     }
 }
