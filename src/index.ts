@@ -1,9 +1,10 @@
-import { Client, Collection, GatewayIntentBits, Snowflake } from 'discord.js'
-import { Message, Ollama } from 'ollama'
+import { Client, Collection, GatewayIntentBits, Snowflake, Message as DiscordMessage, OmitPartialGroupDMChannel } from 'discord.js'
+import { Message as OllamaMessage, Ollama } from 'ollama'
 import identity from './identity'
 import 'dotenv/config'
 
-const MAX_HISTORY = 40
+const MAX_HISTORY = 50
+const BOT_NAME_PATTERN = /\b(Rocky)\b/i
 
 const client = new Client({
     intents: [
@@ -19,14 +20,70 @@ const ollama = new Ollama({
     },
 })
 
-const conversations = new Collection<Snowflake, Message[]>()
+const conversations = new Collection<Snowflake, OllamaMessage[]>()
+const channelLocks = new Collection<Snowflake, Promise<void>>()
 
-function getConversation(key: Snowflake): Message[] {
-    if (!conversations.has(key)) {
-        conversations.set(key, [])
+function enqueue(channelId: Snowflake, task: () => Promise<void>): Promise<void> {
+    const previousLock = channelLocks.get(channelId) ?? Promise.resolve()
+    const nextLock = previousLock.then(task).catch(console.error)
+
+    channelLocks.set(channelId, nextLock)
+
+    return nextLock
+}
+
+async function sendResponse(message: OmitPartialGroupDMChannel<DiscordMessage>, history: OllamaMessage[]): Promise<void> {
+    try {
+        await message.channel.sendTyping()
+
+        const response = await ollama.chat({
+            model: 'gemma4:cloud',
+            messages: [{ role: 'system', content: identity }, ...history]
+        })
+ 
+        const chunks = response.message.content
+            .split(/\r\n|\r|\n/)
+            .map((c) => c.trim())
+            .filter(Boolean)
+        
+        if (chunks.length === 0) return
+ 
+        let first = true
+
+        for (const chunk of chunks) {
+            await message.channel.sendTyping()
+            await new Promise((resolve) => setTimeout(resolve, Math.min(chunk.length * 25, 4000)))
+ 
+            if (first) {
+                await message.reply(chunk)
+
+                first = false
+            } else {
+                await message.channel.send(chunk)
+            }
+        }
+
+        for (const chunk of chunks) {
+            history.push({ role: 'assistant', content: chunk })
+        }
+
+        if (history.length > MAX_HISTORY) {
+            history.splice(0, history.length - MAX_HISTORY)
+        }
+    } catch (error) {
+        console.error('Error processing message:', error)
+ 
+        const fallback = 'Hold on, brain lag.'
+
+        await message.channel.sendTyping()
+        await message.reply(fallback)
+ 
+        history.push({ role: 'assistant', content: fallback })
+
+        if (history.length > MAX_HISTORY) {
+            history.splice(0, history.length - MAX_HISTORY)
+        }
     }
-
-    return conversations.get(key)!
 }
 
 client.once('clientReady', () => {
@@ -34,47 +91,38 @@ client.once('clientReady', () => {
 })
 
 client.on('messageCreate', async (message) => {
-    if (message.author.bot) return
     if (!client.user) return
-    if (!message.mentions.has(client.user.id)) return
+    if (message.author.bot) return
+    
+    await enqueue(message.channelId, async () => {
+        if (!client.user) return
 
-    const content = message.content.replace(/<@!?(\d+)>/g, '').trim()
+        const content = message.content.replace(/<@!?(\d+)>/g, (mention, id) => {
+            const member = message.mentions.members?.get(id)
 
-    if (!content) return
+            return member?.displayName ?? member?.user.username ?? mention
+        }).trim()
 
-    try {
-        message.channel.sendTyping()
+        if (!content) return
+        if (!conversations.has(message.channelId)) {
+            conversations.set(message.channelId, [])
+        }
 
-        const history = getConversation(message.channelId)
+        const history = conversations.get(message.channelId)!
         const username = message.member?.displayName ?? message.author.username
-        
+
         history.push({ role: 'user', content: `[${username}]: ${content}` })
 
         if (history.length > MAX_HISTORY) {
             history.splice(0, history.length - MAX_HISTORY)
         }
 
-        console.log(history)
+        const wasAddressed = message.mentions.has(client.user) || BOT_NAME_PATTERN.test(content)
 
-        const response = await ollama.chat({
-            model: 'kimi-k2.5:cloud',
-            messages: [
-                { role: 'system', content: identity },
-                ...history
-            ]
-        })
+        if (!wasAddressed) return
 
-        await message.reply(response.message.content)
-
-        history.push({
-            role: 'assistant',
-            content: response.message.content
-        })
-
-        console.log(history)
-    } catch (error) {
-        console.error('Error processing message:', error)
-    }
+        await sendResponse(message, history)
+    })
 })
 
 client.login(process.env.DISCORD_TOKEN)
