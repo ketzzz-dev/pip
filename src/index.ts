@@ -1,10 +1,9 @@
 import { Client, Collection, GatewayIntentBits, Snowflake, Message as DiscordMessage, OmitPartialGroupDMChannel } from 'discord.js'
 import { Message as OllamaMessage, Ollama } from 'ollama'
-import identity from './identity'
+import { identity, shouldJoin } from './prompts'
 import 'dotenv/config'
 
 const MAX_HISTORY = 50
-const BOT_NAME_PATTERN = /\b(Rocky)\b/i
 
 const client = new Client({
     intents: [
@@ -32,18 +31,66 @@ function enqueue(channelId: Snowflake, task: () => Promise<void>): Promise<void>
     return nextLock
 }
 
+async function shouldRespond(message: OmitPartialGroupDMChannel<DiscordMessage>, client: Client<true>, history: OllamaMessage[]): Promise<boolean> {
+    if (message.mentions.has(client.user, { ignoreRoles: true, ignoreEveryone: true }))
+        return true
+
+    const repliedToId = message.reference?.messageId
+    const repliedTo = repliedToId ? message.channel.messages.cache.get(repliedToId) : undefined
+
+    if (repliedTo?.author.id === client.user.id)
+        return true
+
+    try {
+        const response = await ollama.chat({
+            model: 'gemma4:cloud',
+            messages: [
+                {
+                    role: 'system', 
+                    content: identity
+                },
+                ...history,
+                {
+                    role: 'system',
+                    content: shouldJoin
+                }
+            ],
+            options: {
+                num_predict: 3
+            }
+        })
+
+        console.log(response.message.content)
+        
+        const affirmativeRegex = /^\s*yes\b/i
+
+        return affirmativeRegex.test(response.message.content)
+    } catch (error) {
+        console.error('Error checking if should respond:', error)
+
+        return false
+    }
+}
+
+
 async function sendResponse(message: OmitPartialGroupDMChannel<DiscordMessage>, history: OllamaMessage[]): Promise<void> {
     try {
         await message.channel.sendTyping()
 
         const response = await ollama.chat({
             model: 'gemma4:cloud',
-            messages: [{ role: 'system', content: identity }, ...history]
+            messages: [
+                {
+                    role: 'system',
+                    content: identity
+                },
+                ...history
+            ]
         })
  
         const chunks = response.message.content
             .split(/\r\n|\r|\n/)
-            .map((c) => c.trim())
+            .map(c => c.trim())
             .filter(Boolean)
         
         if (chunks.length === 0) return
@@ -52,7 +99,7 @@ async function sendResponse(message: OmitPartialGroupDMChannel<DiscordMessage>, 
 
         for (const chunk of chunks) {
             await message.channel.sendTyping()
-            await new Promise((resolve) => setTimeout(resolve, Math.min(chunk.length * 25, 4000)))
+            await new Promise(resolve => setTimeout(resolve, Math.min(chunk.length * 25, 4000)))
  
             if (first) {
                 await message.reply(chunk)
@@ -63,13 +110,8 @@ async function sendResponse(message: OmitPartialGroupDMChannel<DiscordMessage>, 
             }
         }
 
-        for (const chunk of chunks) {
-            history.push({ role: 'assistant', content: chunk })
-        }
-
-        if (history.length > MAX_HISTORY) {
-            history.splice(0, history.length - MAX_HISTORY)
-        }
+        for (const chunk of chunks) history.push({ role: 'assistant', content: chunk })
+        if (history.length > MAX_HISTORY) history.splice(0, history.length - MAX_HISTORY)
     } catch (error) {
         console.error('Error processing message:', error)
  
@@ -80,9 +122,7 @@ async function sendResponse(message: OmitPartialGroupDMChannel<DiscordMessage>, 
  
         history.push({ role: 'assistant', content: fallback })
 
-        if (history.length > MAX_HISTORY) {
-            history.splice(0, history.length - MAX_HISTORY)
-        }
+        if (history.length > MAX_HISTORY) history.splice(0, history.length - MAX_HISTORY)
     }
 }
 
@@ -90,8 +130,8 @@ client.once('clientReady', () => {
     console.log(`Logged in as ${client.user?.tag}!`)
 })
 
-client.on('messageCreate', async (message) => {
-    if (!client.user) return
+client.on('messageCreate', async message => {
+    if (!client.isReady()) return
     if (message.author.bot) return
     
     await enqueue(message.channelId, async () => {
@@ -104,23 +144,16 @@ client.on('messageCreate', async (message) => {
         }).trim()
 
         if (!content) return
-        if (!conversations.has(message.channelId)) {
-            conversations.set(message.channelId, [])
-        }
+        if (!conversations.has(message.channelId)) conversations.set(message.channelId, [])
 
         const history = conversations.get(message.channelId)!
         const username = message.member?.displayName ?? message.author.username
 
         history.push({ role: 'user', content: `[${username}]: ${content}` })
 
-        if (history.length > MAX_HISTORY) {
-            history.splice(0, history.length - MAX_HISTORY)
-        }
-
-        const wasAddressed = message.mentions.has(client.user) || BOT_NAME_PATTERN.test(content)
-
-        if (!wasAddressed) return
-
+        if (history.length > MAX_HISTORY) history.splice(0, history.length - MAX_HISTORY)
+        if (!await shouldRespond(message, client, history)) return
+        
         await sendResponse(message, history)
     })
 })
